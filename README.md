@@ -1,22 +1,22 @@
-# Engineering Template
+# Montra
 
-A language-agnostic GitHub repository template for structured issues, disciplined pull requests and automated review checks.
+**Your money, on autopilot.**
 
-## Start here
+Montra is a personal financial management application focused on reliable automation and accurate financial records. It reports primarily in MKD, supports EUR and USD, and uses the Europe/Skopje timezone. ChatGPT will provide the conversational interface through Montra MCP tools; the application will not contain an embedded chatbot.
 
-1. Select **Use this template** on GitHub after publishing this repository as a template.
-2. Replace the placeholders in `docs/PROJECT_CONTEXT.md`.
-3. Configure issue labels, project board, collaborators and branch protection manually (repository settings do **not** carry over from a template).
-4. Adapt `.github/workflows/ci.yml` for the project's actual build/lint/test commands; never mark an unconfigured check as successful.
-5. Configure your Codex GitHub connection/MCP separately, with minimum required permissions.
+## Project status
 
-## Workflow
+Phase 0 planning is prepared for review. Application implementation has not started; the technology stack and database schema are not finalized. Supabase is being evaluated for PostgreSQL, authentication and scheduling alongside documented alternatives.
 
-Issue → branch (`feat/123-short-name`, `fix/123-short-name`) → PR → tests / code review → merge.
+- [Phase 0 review summary](docs/phase-0/REVIEW_SUMMARY.md)
+- [All planning documents](docs/phase-0/README.md)
+- [Proposed GitHub backlog — 26 issue drafts](docs/phase-0/BACKLOG.md)
+- [Project context](docs/PROJECT_CONTEXT.md)
 
-## Limitations
+## Development workflow
 
-- `AGENTS.md` guides an AI agent; it does not enforce a GitHub policy.
-- GitHub Free protects public repositories, not private repositories, with the same enforced branch-protection controls.
-- There is no guarantee automated review finds every bug or vulnerability.
-- Template repositories copy files, not all repository settings, issue labels or project boards.
+Follow [AGENTS.md](AGENTS.md), [CONTRIBUTING.md](CONTRIBUTING.md) and the [setup checklist](docs/SETUP_CHECKLIST.md). Use focused issue-linked branches and PRs for approved implementation, document real validation results and security risks, and preserve financial integrity.
+
+The current default branch is `master`. Remaining template configuration changes are documented in the [template review](docs/phase-0/TEMPLATE_REVIEW.md). Build, lint and application test commands do not exist yet; repository hygiene and scanner checks are not application validation.
+
+Live issue creation, configuration changes, dependency installation and application work remain subject to owner approval. No financial data or credentials belong in public issues, fixtures or commits.

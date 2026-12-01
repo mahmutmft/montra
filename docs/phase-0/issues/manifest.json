@@ -1,0 +1,417 @@
+[
+  {
+    "id": "DRAFT-01",
+    "title": "[TASK] Adopt reviewed Phase 0 requirements and project context",
+    "phase": "0",
+    "labels": [
+      "type:chore",
+      "priority:high",
+      "area:docs"
+    ],
+    "dependencies": [],
+    "path": "issues/DRAFT-01.md"
+  },
+  {
+    "id": "DRAFT-02",
+    "title": "[TASK] Resolve financial policy and release-boundary decisions",
+    "phase": "0",
+    "labels": [
+      "type:chore",
+      "priority:high",
+      "area:docs",
+      "status:blocked"
+    ],
+    "dependencies": [
+      "DRAFT-01"
+    ],
+    "path": "issues/DRAFT-02.md"
+  },
+  {
+    "id": "DRAFT-03",
+    "title": "[TASK] Prove Supabase Auth compatibility with the intended ChatGPT MCP client",
+    "phase": "1 gate",
+    "labels": [
+      "type:chore",
+      "priority:high",
+      "area:backend",
+      "status:blocked"
+    ],
+    "dependencies": [
+      "DRAFT-01",
+      "DRAFT-02"
+    ],
+    "path": "issues/DRAFT-03.md"
+  },
+  {
+    "id": "DRAFT-04",
+    "title": "[TASK] Compare Supabase job execution with Graphile Worker using failure scenarios",
+    "phase": "1 gate",
+    "labels": [
+      "type:chore",
+      "priority:high",
+      "area:backend",
+      "status:blocked"
+    ],
+    "dependencies": [
+      "DRAFT-01",
+      "DRAFT-02"
+    ],
+    "path": "issues/DRAFT-04.md"
+  },
+  {
+    "id": "DRAFT-05",
+    "title": "[TASK] Verify Apple Pay Shortcut payload and source coverage on the owner device",
+    "phase": "1 gate",
+    "labels": [
+      "type:chore",
+      "priority:high",
+      "area:backend",
+      "status:blocked"
+    ],
+    "dependencies": [
+      "DRAFT-01",
+      "DRAFT-03"
+    ],
+    "path": "issues/DRAFT-05.md"
+  },
+  {
+    "id": "DRAFT-06",
+    "title": "[TASK] Inventory Google Sheets history and define reconciliation checkpoints",
+    "phase": "0 discovery",
+    "labels": [
+      "type:chore",
+      "priority:high",
+      "area:docs",
+      "status:blocked"
+    ],
+    "dependencies": [
+      "DRAFT-01"
+    ],
+    "path": "issues/DRAFT-06.md"
+  },
+  {
+    "id": "DRAFT-07",
+    "title": "[TASK] Configure Montra engineering-template conventions and merge checks",
+    "phase": "1 setup",
+    "labels": [
+      "type:chore",
+      "priority:high",
+      "area:docs",
+      "status:blocked"
+    ],
+    "dependencies": [
+      "DRAFT-01"
+    ],
+    "path": "issues/DRAFT-07.md"
+  },
+  {
+    "id": "DRAFT-08",
+    "title": "[TASK] Establish the approved application skeleton and single-owner authentication",
+    "phase": "1",
+    "labels": [
+      "type:chore",
+      "priority:high",
+      "area:backend",
+      "status:blocked"
+    ],
+    "dependencies": [
+      "DRAFT-02",
+      "DRAFT-03",
+      "DRAFT-04",
+      "DRAFT-07"
+    ],
+    "path": "issues/DRAFT-08.md"
+  },
+  {
+    "id": "DRAFT-09",
+    "title": "[FEATURE] Design and implement the reviewed exact-money ledger command boundary",
+    "phase": "1",
+    "labels": [
+      "type:feature",
+      "priority:high",
+      "area:backend",
+      "status:blocked"
+    ],
+    "dependencies": [
+      "DRAFT-02",
+      "DRAFT-08"
+    ],
+    "path": "issues/DRAFT-09.md"
+  },
+  {
+    "id": "DRAFT-10",
+    "title": "[FEATURE] Add accounts, payment instruments and manual transaction history",
+    "phase": "2",
+    "labels": [
+      "type:feature",
+      "priority:high",
+      "area:frontend",
+      "status:blocked"
+    ],
+    "dependencies": [
+      "DRAFT-09"
+    ],
+    "path": "issues/DRAFT-10.md"
+  },
+  {
+    "id": "DRAFT-11",
+    "title": "[FEATURE] Show a reconciled financial dashboard with separate fund states",
+    "phase": "2",
+    "labels": [
+      "type:feature",
+      "priority:high",
+      "area:frontend",
+      "status:blocked"
+    ],
+    "dependencies": [
+      "DRAFT-10"
+    ],
+    "path": "issues/DRAFT-11.md"
+  },
+  {
+    "id": "DRAFT-12",
+    "title": "[FEATURE] Connect ChatGPT to Montra MCP with authorized read tools",
+    "phase": "3",
+    "labels": [
+      "type:feature",
+      "priority:high",
+      "area:backend",
+      "status:blocked"
+    ],
+    "dependencies": [
+      "DRAFT-03",
+      "DRAFT-11"
+    ],
+    "path": "issues/DRAFT-12.md"
+  },
+  {
+    "id": "DRAFT-13",
+    "title": "[FEATURE] Add idempotent transaction write tools to Montra MCP",
+    "phase": "3",
+    "labels": [
+      "type:feature",
+      "priority:high",
+      "area:backend",
+      "status:blocked"
+    ],
+    "dependencies": [
+      "DRAFT-12",
+      "DRAFT-09"
+    ],
+    "path": "issues/DRAFT-13.md"
+  },
+  {
+    "id": "DRAFT-14",
+    "title": "[FEATURE] Build durable source-event ingestion and exception recovery",
+    "phase": "4",
+    "labels": [
+      "type:feature",
+      "priority:high",
+      "area:backend",
+      "status:blocked"
+    ],
+    "dependencies": [
+      "DRAFT-04",
+      "DRAFT-13"
+    ],
+    "path": "issues/DRAFT-14.md"
+  },
+  {
+    "id": "DRAFT-15",
+    "title": "[FEATURE] Integrate manual cash Shortcuts and verified Apple Pay capture",
+    "phase": "4",
+    "labels": [
+      "type:feature",
+      "priority:high",
+      "area:backend",
+      "status:blocked"
+    ],
+    "dependencies": [
+      "DRAFT-05",
+      "DRAFT-14"
+    ],
+    "path": "issues/DRAFT-15.md"
+  },
+  {
+    "id": "DRAFT-16",
+    "title": "[FEATURE] Implement a repeatable Sheets migration with owner-reviewed reconciliation",
+    "phase": "4",
+    "labels": [
+      "type:feature",
+      "priority:high",
+      "area:backend",
+      "status:blocked"
+    ],
+    "dependencies": [
+      "DRAFT-06",
+      "DRAFT-14"
+    ],
+    "path": "issues/DRAFT-16.md"
+  },
+  {
+    "id": "DRAFT-17",
+    "title": "[FEATURE] Refresh reference FX rates with explicit historical reporting policy",
+    "phase": "4",
+    "labels": [
+      "type:feature",
+      "priority:medium",
+      "area:backend",
+      "status:blocked"
+    ],
+    "dependencies": [
+      "DRAFT-14",
+      "DRAFT-02"
+    ],
+    "path": "issues/DRAFT-17.md"
+  },
+  {
+    "id": "DRAFT-18",
+    "title": "[FEATURE] Categorize transactions using rules with auditable owner correction",
+    "phase": "4",
+    "labels": [
+      "type:feature",
+      "priority:medium",
+      "area:backend",
+      "status:blocked"
+    ],
+    "dependencies": [
+      "DRAFT-14"
+    ],
+    "path": "issues/DRAFT-18.md"
+  },
+  {
+    "id": "DRAFT-19",
+    "title": "[FEATURE] Track expected income and confirm partial receipts without duplication",
+    "phase": "5",
+    "labels": [
+      "type:feature",
+      "priority:high",
+      "area:backend",
+      "status:blocked"
+    ],
+    "dependencies": [
+      "DRAFT-13",
+      "DRAFT-14"
+    ],
+    "path": "issues/DRAFT-19.md"
+  },
+  {
+    "id": "DRAFT-20",
+    "title": "[FEATURE] Record loans and partial repayments with separate principal reporting",
+    "phase": "5",
+    "labels": [
+      "type:feature",
+      "priority:medium",
+      "area:backend",
+      "status:blocked"
+    ],
+    "dependencies": [
+      "DRAFT-13",
+      "DRAFT-14"
+    ],
+    "path": "issues/DRAFT-20.md"
+  },
+  {
+    "id": "DRAFT-21",
+    "title": "[FEATURE] Apply verified student meal allowance, expiry and holiday rules",
+    "phase": "5",
+    "labels": [
+      "type:feature",
+      "priority:high",
+      "area:backend",
+      "status:blocked"
+    ],
+    "dependencies": [
+      "DRAFT-02",
+      "DRAFT-14"
+    ],
+    "path": "issues/DRAFT-21.md"
+  },
+  {
+    "id": "DRAFT-22",
+    "title": "[FEATURE] Track budgets and subscriptions with payment matching",
+    "phase": "5",
+    "labels": [
+      "type:feature",
+      "priority:medium",
+      "area:frontend",
+      "status:blocked"
+    ],
+    "dependencies": [
+      "DRAFT-13",
+      "DRAFT-14"
+    ],
+    "path": "issues/DRAFT-22.md"
+  },
+  {
+    "id": "DRAFT-23",
+    "title": "[FEATURE] Deliver scheduled reports and actionable automation/spending alerts",
+    "phase": "5",
+    "labels": [
+      "type:feature",
+      "priority:medium",
+      "area:backend",
+      "status:blocked"
+    ],
+    "dependencies": [
+      "DRAFT-17",
+      "DRAFT-18",
+      "DRAFT-19",
+      "DRAFT-21",
+      "DRAFT-22"
+    ],
+    "path": "issues/DRAFT-23.md"
+  },
+  {
+    "id": "DRAFT-24",
+    "title": "[FEATURE] Validate mobile PWA, themes and accessible online financial flows",
+    "phase": "6",
+    "labels": [
+      "type:feature",
+      "priority:medium",
+      "area:frontend",
+      "status:blocked"
+    ],
+    "dependencies": [
+      "DRAFT-13",
+      "DRAFT-15",
+      "DRAFT-16"
+    ],
+    "path": "issues/DRAFT-24.md"
+  },
+  {
+    "id": "DRAFT-25",
+    "title": "[TASK] Prove backup recovery, security controls and reconciled production cutover",
+    "phase": "6",
+    "labels": [
+      "type:chore",
+      "priority:high",
+      "area:backend",
+      "status:blocked"
+    ],
+    "dependencies": [
+      "DRAFT-16",
+      "DRAFT-21",
+      "DRAFT-24",
+      "DRAFT-26"
+    ],
+    "path": "issues/DRAFT-25.md"
+  },
+  {
+    "id": "DRAFT-26",
+    "title": "[FEATURE] Extend Montra MCP to expected income, loans and repayments",
+    "phase": "5",
+    "labels": [
+      "type:feature",
+      "priority:high",
+      "area:backend",
+      "status:blocked"
+    ],
+    "dependencies": [
+      "DRAFT-13",
+      "DRAFT-19",
+      "DRAFT-20"
+    ],
+    "path": "issues/DRAFT-26.md"
+  }
+]
