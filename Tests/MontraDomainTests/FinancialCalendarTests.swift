@@ -173,3 +173,16 @@ func endOfMonthClampingNeverMovesTheJanuaryAnchor(year: Int) throws {
     }
     #expect(schedule.versions.map(\.id) == [old.id])
 }
+
+@Test func catchUpKeepsGoingWhenATimezoneSkipsAnEntireCivilDay() throws {
+    let calendar = try FinancialCalendar(timeZoneIdentifier: "Pacific/Apia")
+    let start = try instant(2011, 11, 1)
+    let end = try instant(2012, 2, 1)
+    let schedule = MonthlySchedule(id: UUID(), anchor: try month(2011, 11),
+                                   initialVersion: try calendarRule(calendar, effective: start, day: 30))
+    let missing = try FinancialDate(month: month(2011, 12), day: 30)
+    #expect(throws: FinancialCalendarError.invalidDate) { try calendar.start(of: missing) }
+    let result = try schedule.occurrences(in: FinancialPeriod(start: start, end: end))
+    #expect(result.map(\.id.month.month) == [11, 12, 1])
+    #expect(result.map(\.localDate.day) == [30, 31, 30])
+}

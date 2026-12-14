@@ -94,8 +94,7 @@ public struct MonthlySchedule: Sendable {
                 pending = nil
                 continue
             }
-            let date = try FinancialDate(month: month, day: min(version.dayOfMonth, month.days))
-            let due = try version.calendar.start(of: date)
+            let (date, due) = try dateAndDue(in: month, under: version)
             // If an edit moves a pending slot into the past, preserve its
             // previous date instead of backdating it or silently dropping it.
             guard due >= version.effectiveFrom else { continue }
@@ -104,4 +103,18 @@ public struct MonthlySchedule: Sendable {
         }
         return pending
     }
+    private func dateAndDue(
+        in month: FinancialMonth, under version: MonthlyRuleVersion
+    ) throws(FinancialCalendarError) -> (FinancialDate, Date) {
+        let preferred = try FinancialDate(month: month, day: min(version.dayOfMonth, month.days))
+        if let due = try? version.calendar.start(of: preferred) { return (preferred, due) }
+        // Some timezone reforms skip an entire local day. Apply the same
+        // month-end fallback while keeping explicit calendar date lookup strict.
+        for day in stride(from: month.days, through: 1, by: -1) {
+            let fallback = try FinancialDate(month: month, day: day)
+            if let due = try? version.calendar.start(of: fallback) { return (fallback, due) }
+        }
+        throw .invalidDate
+    }
+
 }
