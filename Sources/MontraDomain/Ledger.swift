@@ -62,10 +62,12 @@ public struct LedgerEntry: Equatable, Sendable {
     public let reversesCommandID: UUID?
     public let allowanceGrantID: AllowanceGrantID?
     public let loanID: UUID?
+    public let plannedOccurrenceID: PlannedOccurrence.ID?
 
     fileprivate init(
         commandID: UUID, accountID: UUID, kind: Kind, change: Money,
-        dates: EntryDates, reversesCommandID: UUID? = nil, allowanceGrantID: AllowanceGrantID? = nil, loanID: UUID? = nil
+        dates: EntryDates, reversesCommandID: UUID? = nil, allowanceGrantID: AllowanceGrantID? = nil,
+        loanID: UUID? = nil, plannedOccurrenceID: PlannedOccurrence.ID? = nil
     ) {
         self.commandID = commandID
         self.accountID = accountID
@@ -76,6 +78,7 @@ public struct LedgerEntry: Equatable, Sendable {
         self.reversesCommandID = reversesCommandID
         self.allowanceGrantID = allowanceGrantID
         self.loanID = loanID
+        self.plannedOccurrenceID = plannedOccurrenceID
     }
 }
 
@@ -112,6 +115,7 @@ public enum LedgerError: Error, Equatable, Sendable {
     case missingStatementProvenance
     case allowance(AllowanceError)
     case debt(DebtError)
+    case plan(PlanError)
     case money(MoneyError)
 }
 
@@ -130,6 +134,7 @@ public struct Ledger: Sendable {
         case restrictedSpend(RestrictedSpendReceipt)
         case allowanceEvent
         case debt(DebtReceipt, effectiveAt: Date?)
+        case planConfirmation(PlanConfirmationReceipt, effectiveAt: Date?)
     }
 
     private var applied: [UUID: AppliedOperation] = [:]
@@ -137,6 +142,8 @@ public struct Ledger: Sendable {
     private var allowancePrograms: [UUID: AllowanceProgram] = [:]
     private var allowanceGrants: [AllowanceGrantID: AllowanceGrant] = [:]
     private var debtPositions: [UUID: DebtPosition] = [:]
+    private var recurringPlans: [UUID: RecurringPlan] = [:]
+    private var plannedPositions: [PlannedOccurrence.ID: PlannedPosition] = [:]
 
     public init() {}
 
@@ -337,6 +344,7 @@ extension Ledger {
         let dueExpiries = try staged.expireDueCorrectionGrants(originalID, dates: dates)
         let reversals = try staged.reverse(originalEntries, originalID: originalID, id: id, dates: dates)
         try staged.reverseDebtPrincipal(for: originalID, dates: dates)
+        try staged.restorePlanConfirmation(for: originalID, dates: dates)
         let restoredGrants = try staged.restoreRestrictedSpend(originalID)
         let replacements = try staged.postReplacement(correction.replacement, dates: dates)
         let adjustments = try staged.reexpireRestoredGrants(restoredGrants, id: id, dates: dates)
@@ -367,6 +375,8 @@ extension Ledger {
             return [receipt.entry]
         case let .debt(receipt, _):
             return receipt.entries
+        case let .planConfirmation(receipt, _):
+            return [receipt.entry]
         case .posting, .correction, .reconciliation, .allowanceEvent:
             throw .unsupportedCorrectionTarget(id)
         }
@@ -385,7 +395,8 @@ extension Ledger {
             balances[accountID] = try adding(change, to: current)
             entries.append(LedgerEntry(
                 commandID: id, accountID: accountID, kind: original.kind, change: change,
-                dates: dates, reversesCommandID: originalID, loanID: original.loanID
+                dates: dates, reversesCommandID: originalID, loanID: original.loanID,
+                plannedOccurrenceID: original.plannedOccurrenceID
             ))
         }
         self.entries.append(contentsOf: entries)
@@ -406,6 +417,8 @@ extension Ledger {
             return [try postRestrictedSpend(spend, id: id, recordedAt: dates.recorded, isCorrection: true).entry]
         case let .debt(id, command):
             return try apply(command, id: id, effectiveAt: dates.effective, recordedAt: dates.recorded).entries
+        case let .planConfirmation(id, confirmation):
+            return [try confirm(confirmation, id: id, effectiveAt: dates.effective, recordedAt: dates.recorded).entry]
         case nil:
             return []
         }
@@ -884,5 +897,169 @@ extension Ledger {
             current = next
         }
         return Money(minorUnits: current, currency: loan.currency)
+    }
+}
+
+extension Ledger {
+    public func plannedPosition(for id: PlannedOccurrence.ID) -> PlannedPosition? {
+        plannedPositions[id]
+    }
+
+    public func planConfirmationReceipt(for id: UUID) -> PlanConfirmationReceipt? {
+        guard case let .planConfirmation(receipt, _) = applied[id] else { return nil }
+        return receipt
+    }
+
+    @discardableResult
+    public mutating func plan(
+        id: UUID, terms: PlanTerms, dueAt: Date, recordedAt: Date = Date()
+    ) throws(LedgerError) -> PlannedPosition {
+        _ = try EntryDates(effective: dueAt, recorded: recordedAt)
+        let occurrence = PlannedOccurrence(id: .oneTime(id), terms: terms, dueAt: dueAt, sourceVersionID: nil)
+        if let existing = plannedPositions[occurrence.id] {
+            guard existing.occurrence == occurrence else { throw .plan(.occurrenceConflict(occurrence.id)) }
+            return existing
+        }
+        let position = PlannedPosition(occurrence: occurrence, plannedAt: recordedAt, remaining: terms.amount)
+        plannedPositions[occurrence.id] = position
+        return position
+    }
+
+    public mutating func registerRecurringPlan(_ plan: RecurringPlan) throws(LedgerError) {
+        let id = plan.schedule.id
+        guard recurringPlans[id] == nil else { throw .plan(.duplicateRecurringPlan(id)) }
+        recurringPlans[id] = plan
+    }
+
+    public mutating func addRecurringPlanVersion(
+        _ rule: MonthlyRuleVersion, terms: PlanTerms, to planID: UUID, recordedAt: Date
+    ) throws(LedgerError) {
+        guard var plan = recurringPlans[planID] else { throw .plan(.unknownRecurringPlan(planID)) }
+        do {
+            try plan.addVersion(rule, terms: terms, recordedAt: recordedAt)
+        } catch {
+            throw .plan(.calendar(error))
+        }
+        recurringPlans[planID] = plan
+    }
+
+    /// Future dates can be previewed without creating plan positions or postings.
+    public func previewRecurringPlan(
+        _ planID: UUID, in window: FinancialPeriod
+    ) throws(LedgerError) -> [PlannedOccurrence] {
+        guard let plan = recurringPlans[planID] else { throw .plan(.unknownRecurringPlan(planID)) }
+        let scheduled: [PlannedOccurrence]
+        do {
+            scheduled = try plan.occurrences(in: window)
+        } catch {
+            throw .plan(.calendar(error))
+        }
+        let materialized = plannedPositions.values.compactMap { position -> PlannedOccurrence? in
+            let occurrence = position.occurrence
+            guard case let .monthly(id) = occurrence.id, id.ruleID == planID,
+                  window.contains(occurrence.dueAt) else { return nil }
+            return occurrence
+        }
+        let unmaterialized = scheduled.filter { plannedPositions[$0.id] == nil }
+        return (materialized + unmaterialized).sorted {
+            if $0.dueAt != $1.dueAt { return $0.dueAt < $1.dueAt }
+            guard case let .monthly(lhs) = $0.id, case let .monthly(rhs) = $1.id else { return false }
+            return lhs.month.index < rhs.month.index
+        }
+    }
+
+    /// Saves due occurrences once as plans. Any future occurrences in the
+    /// window remain previews. Catch-up does not create ledger entries.
+    @discardableResult
+    public mutating func catchUpRecurringPlan(
+        _ planID: UUID, in window: FinancialPeriod, recordedAt: Date = Date()
+    ) throws(LedgerError) -> [PlannedPosition] {
+        _ = try EntryDates(effective: nil, recorded: recordedAt)
+        let occurrences = try previewRecurringPlan(planID, in: window)
+        var created: [PlannedPosition] = []
+        for occurrence in occurrences where occurrence.dueAt <= recordedAt && plannedPositions[occurrence.id] == nil {
+            let position = PlannedPosition(occurrence: occurrence, plannedAt: recordedAt, remaining: occurrence.terms.amount)
+            plannedPositions[occurrence.id] = position
+            created.append(position)
+        }
+        return created
+    }
+
+    /// An explicit command posts a receipt/payment linked to one plan. The
+    /// command never infers a link from dates, amounts, or other postings.
+    @discardableResult
+    public mutating func confirm(
+        _ confirmation: PlanConfirmation, id: UUID, effectiveAt: Date? = nil, recordedAt: Date = Date()
+    ) throws(LedgerError) -> PlanConfirmationReceipt {
+        if let previous = applied[id] {
+            guard case let .planConfirmation(receipt, originalDate) = previous,
+                  receipt.confirmation == confirmation, originalDate == effectiveAt else { throw .commandConflict(id) }
+            return receipt
+        }
+        let occurrenceID = confirmation.occurrenceID
+        guard var position = plannedPositions[occurrenceID] else { throw .plan(.unknownOccurrence(occurrenceID)) }
+        let dates = try EntryDates(effective: effectiveAt, recorded: recordedAt)
+        guard dates.effective <= dates.recorded else { throw .plan(.futureConfirmation) }
+        guard confirmation.attribution.hasNonWhitespaceContent else { throw .plan(.missingAttribution) }
+        let currency = position.occurrence.terms.amount.currency
+        try requireCurrency(confirmation.amount, currency)
+        guard confirmation.amount.minorUnits > 0 else { throw .nonPositiveAmount }
+        guard confirmation.amount.minorUnits <= position.remaining.minorUnits else {
+            throw .plan(.overConfirmation(occurrenceID))
+        }
+
+        let current = try balance(for: confirmation.accountID)
+        try requireOrdinaryAccount(confirmation.accountID)
+        let incoming = position.occurrence.terms.kind == .expectedIncome
+        let change = Money(minorUnits: incoming ? confirmation.amount.minorUnits : -confirmation.amount.minorUnits,
+                           currency: currency)
+        let entry = LedgerEntry(
+            commandID: id, accountID: confirmation.accountID, kind: incoming ? .income : .expense,
+            change: change, dates: dates, plannedOccurrenceID: occurrenceID
+        )
+        let updated = try adding(change, to: current)
+        position.remaining = try historicalPlanRemaining(for: position, appending: [entry])
+
+        let receipt = PlanConfirmationReceipt(confirmation: confirmation, entry: entry, remainingAfter: position.remaining)
+        balances[entry.accountID] = updated
+        entries.append(entry)
+        plannedPositions[occurrenceID] = position
+        applied[id] = .planConfirmation(receipt, effectiveAt: effectiveAt)
+        return receipt
+    }
+
+    private mutating func restorePlanConfirmation(for originalID: UUID, dates: EntryDates) throws(LedgerError) {
+        guard let receipt = planConfirmationReceipt(for: originalID) else { return }
+        guard dates.effective >= receipt.entry.effectiveAt else { throw .plan(.correctionBeforeConfirmation) }
+        guard dates.effective <= dates.recorded else { throw .plan(.futureConfirmation) }
+        let id = receipt.confirmation.occurrenceID
+        guard var position = plannedPositions[id] else { throw .plan(.unknownOccurrence(id)) }
+        position.remaining = try historicalPlanRemaining(for: position)
+        plannedPositions[id] = position
+    }
+
+    private func historicalPlanRemaining(for position: PlannedPosition, appending new: [LedgerEntry] = [])
+        throws(LedgerError) -> Money
+    {
+        let occurrence = position.occurrence
+        let limit = occurrence.terms.amount
+        let incoming = occurrence.terms.kind == .expectedIncome
+        let linked = entries.filter { $0.plannedOccurrenceID == occurrence.id } + new
+        let ordered = linked.enumerated().sorted {
+            if $0.element.effectiveAt == $1.element.effectiveAt { return $0.offset < $1.offset }
+            return $0.element.effectiveAt < $1.element.effectiveAt
+        }
+        var remaining = limit.minorUnits
+        for item in ordered {
+            let change = item.element.change.minorUnits
+            let (next, overflow) = incoming
+                ? remaining.subtractingReportingOverflow(change) : remaining.addingReportingOverflow(change)
+            guard !overflow else { throw .money(.overflow) }
+            guard (0...limit.minorUnits).contains(next) else {
+                throw .plan(.invalidHistoricalConfirmation(occurrence.id))
+            }
+            remaining = next
+        }
+        return Money(minorUnits: remaining, currency: limit.currency)
     }
 }
