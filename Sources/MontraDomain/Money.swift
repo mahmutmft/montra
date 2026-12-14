@@ -43,7 +43,8 @@ public struct Money: Equatable, Sendable {
             guard fraction.utf8.count <= 2 else { throw .unsupportedPrecision }
         }
 
-        let digits = whole + fraction + String(repeating: "0", count: 2 - fraction.utf8.count)
+        let padding = String(repeating: "0", count: 2 - fraction.utf8.count)
+        let digits = String(whole) + String(fraction) + padding
         let normalized = digits.drop(while: { $0 == "0" })
         let signed = (negative ? "-" : "") + (normalized.isEmpty ? "0" : String(normalized))
         guard let minorUnits = Int64(signed) else { throw .overflow }
