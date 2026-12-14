@@ -4,10 +4,11 @@ import struct Foundation.UUID
 public enum CorrectionReplacement: Equatable, Sendable {
     case posting(id: UUID, command: LedgerCommand)
     case transfer(id: UUID, transfer: Transfer)
+    case restrictedSpend(id: UUID, accountID: UUID, amount: Money)
 
     var id: UUID {
         switch self {
-        case let .posting(id, _), let .transfer(id, _): id
+        case let .posting(id, _), let .transfer(id, _), let .restrictedSpend(id, _, _): id
         }
     }
 }
@@ -43,15 +44,19 @@ public struct CorrectionReceipt: Equatable, Sendable {
     public let recordedAt: Date
     public let reversalEntries: [LedgerEntry]
     public let replacementEntries: [LedgerEntry]
+    /// Due expiries and re-expiries associated with a restricted spend correction.
+    public let adjustmentEntries: [LedgerEntry]
 }
 
 extension CorrectionReceipt {
     /// A statement checkpoint includes activity through its cutoff, inclusively.
     /// Consumers can use this to flag a comparison for review.
     public func affects(accountID: UUID, through cutoff: Date) -> Bool {
-        effectiveAt <= cutoff && (
-            reversalEntries.contains { $0.accountID == accountID } ||
-            replacementEntries.contains { $0.accountID == accountID }
-        )
+        func covered(_ entry: LedgerEntry) -> Bool {
+            entry.accountID == accountID && entry.effectiveAt <= cutoff
+        }
+        return reversalEntries.contains(where: covered) ||
+            replacementEntries.contains(where: covered) ||
+            adjustmentEntries.contains(where: covered)
     }
 }

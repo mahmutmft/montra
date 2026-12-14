@@ -101,3 +101,17 @@ public struct FinancialCalendar: Sendable {
         return try FinancialPeriod(start: start, end: calendar.startOfDay(for: end))
     }
 }
+
+extension FinancialCalendar {
+    /// End of the final eligible local day, including a short or long DST day.
+    func endOfLocalDay(startingOn date: FinancialDate, afterLocalDays days: Int = 1)
+        throws(FinancialCalendarError) -> Date
+    {
+        guard days > 0, days <= (10_000 - date.month.year) * 366 else { throw .invalidPeriod }
+        let first = try start(of: date)
+        guard let last = calendar.date(byAdding: .day, value: days - 1, to: first),
+              let interval = calendar.dateInterval(of: .day, for: last) else { throw .invalidDate }
+        _ = try localDate(at: last)
+        return interval.end
+    }
+}
