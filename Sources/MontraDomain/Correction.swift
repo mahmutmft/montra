@@ -6,10 +6,12 @@ public enum CorrectionReplacement: Equatable, Sendable {
     case transfer(id: UUID, transfer: Transfer)
     case restrictedSpend(id: UUID, accountID: UUID, amount: Money)
     case debt(id: UUID, command: DebtCommand)
+    case planConfirmation(id: UUID, confirmation: PlanConfirmation)
 
     var id: UUID {
         switch self {
-        case let .posting(id, _), let .transfer(id, _), let .restrictedSpend(id, _, _), let .debt(id, _): id
+        case let .posting(id, _), let .transfer(id, _), let .restrictedSpend(id, _, _),
+             let .debt(id, _), let .planConfirmation(id, _): id
         }
     }
 }
