@@ -87,6 +87,7 @@ public enum LedgerError: Error, Equatable, Sendable {
     case alreadyReversed(UUID)
     case missingCorrectionReason
     case missingCorrectionAttribution
+    case missingStatementProvenance
     case money(MoneyError)
 }
 
@@ -101,6 +102,7 @@ public struct Ledger: Sendable {
         case posting(LedgerCommand, effectiveAt: Date?, entry: LedgerEntry)
         case transfer(TransferReceipt, effectiveAt: Date?)
         case correction(CorrectionReceipt)
+        case reconciliation(ReconciliationCheckpoint, entryCount: Int)
     }
 
     private var applied: [UUID: AppliedOperation] = [:]
@@ -314,7 +316,7 @@ extension Ledger {
             return [entry]
         case let .transfer(receipt, _):
             return receipt.entries
-        case .posting, .correction:
+        case .posting, .correction, .reconciliation:
             throw .unsupportedCorrectionTarget(id)
         }
     }
@@ -351,5 +353,81 @@ extension Ledger {
         case nil:
             return []
         }
+    }
+}
+
+extension Ledger {
+    public func reconciliationCheckpoint(for commandID: UUID) -> ReconciliationCheckpoint? {
+        guard case let .reconciliation(checkpoint, _) = applied[commandID] else { return nil }
+        return checkpoint
+    }
+
+    /// New entries within the original account and cutoff flag the checkpoint
+    /// for review. The saved statement data and comparison remain immutable.
+    public func reconciliationStatus(for commandID: UUID) -> ReconciliationStatus? {
+        guard case let .reconciliation(checkpoint, entryCount) = applied[commandID] else { return nil }
+        let comparison = checkpoint.comparison
+        if entries.dropFirst(entryCount).contains(where: {
+            $0.accountID == comparison.accountID && $0.effectiveAt <= comparison.cutoff
+        }) {
+            return .needsReview
+        }
+        return checkpoint.discrepancy.minorUnits == 0 ? .matched : .discrepancy
+    }
+
+    /// Records a native-currency comparison through the inclusive cutoff.
+    /// Recording a checkpoint does not post a financial entry.
+    @discardableResult
+    public mutating func reconcile(
+        _ comparison: StatementComparison, id: UUID, recordedAt: Date = Date()
+    ) throws(LedgerError) -> ReconciliationCheckpoint {
+        if let previous = applied[id] {
+            guard case let .reconciliation(checkpoint, _) = previous,
+                  checkpoint.comparison == comparison else { throw .commandConflict(id) }
+            return checkpoint
+        }
+        guard let account = accounts[comparison.accountID] else { throw .unknownAccount(comparison.accountID) }
+        guard comparison.statementBalance.currency == account.currency else {
+            throw .money(.currencyMismatch(expected: account.currency, actual: comparison.statementBalance.currency))
+        }
+        guard comparison.provenance.hasNonWhitespaceContent else { throw .missingStatementProvenance }
+        guard comparison.cutoff.timeIntervalSinceReferenceDate.isFinite,
+              recordedAt.timeIntervalSinceReferenceDate.isFinite else { throw .invalidEntryDate }
+
+        let ledgerBalance = try balance(of: account, through: comparison.cutoff)
+        let discrepancy: Money
+        do {
+            discrepancy = try comparison.statementBalance.subtracting(ledgerBalance)
+        } catch {
+            throw .money(error)
+        }
+
+        let checkpoint = ReconciliationCheckpoint(
+            commandID: id, comparison: comparison, recordedAt: recordedAt,
+            ledgerBalance: ledgerBalance, discrepancy: discrepancy
+        )
+        applied[id] = .reconciliation(checkpoint, entryCount: entries.count)
+        return checkpoint
+    }
+
+    private func balance(of account: Account, through cutoff: Date) throws(LedgerError) -> Money {
+        // Use two words because a cutoff can exclude entries that offset earlier
+        // postings in insertion order. Only the final balance must fit in Int64.
+        // The high word changes by at most one per entry, so it is bounded by entries.count.
+        var high: Int64 = 0
+        var low: UInt64 = 0
+        for entry in entries where entry.accountID == account.id && entry.effectiveAt <= cutoff {
+            let delta = entry.change.minorUnits
+            let (next, carry) = low.addingReportingOverflow(UInt64(bitPattern: delta))
+            low = next
+            if delta < 0, !carry {
+                high -= 1
+            } else if delta >= 0, carry {
+                high += 1
+            }
+        }
+        let result = Int64(bitPattern: low)
+        guard high == (result < 0 ? -1 : 0) else { throw .money(.overflow) }
+        return Money(minorUnits: result, currency: account.currency)
     }
 }
