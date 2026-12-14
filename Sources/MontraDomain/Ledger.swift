@@ -2,14 +2,21 @@ import struct Foundation.Date
 import struct Foundation.UUID
 
 public struct Account: Equatable, Sendable {
+    public enum Kind: Equatable, Sendable {
+        case ordinary
+        case restricted
+    }
+
     public let id: UUID
     public let name: String
     public let currency: Currency
+    public let kind: Kind
 
-    public init(id: UUID, name: String, currency: Currency) {
+    public init(id: UUID, name: String, currency: Currency, kind: Kind = .ordinary) {
         self.id = id
         self.name = name
         self.currency = currency
+        self.kind = kind
     }
 }
 
@@ -27,6 +34,9 @@ public struct LedgerEntry: Equatable, Sendable {
         case transferOut
         case transferIn
         case transferFee
+        case restrictedGrant
+        case restrictedSpend
+        case restrictedExpiry
 
         public var isOrdinaryExpense: Bool {
             self == .expense || self == .transferFee
@@ -42,10 +52,11 @@ public struct LedgerEntry: Equatable, Sendable {
     public let effectiveAt: Date
     public let recordedAt: Date
     public let reversesCommandID: UUID?
+    public let allowanceGrantID: AllowanceGrantID?
 
     fileprivate init(
         commandID: UUID, accountID: UUID, kind: Kind, change: Money,
-        dates: EntryDates, reversesCommandID: UUID? = nil
+        dates: EntryDates, reversesCommandID: UUID? = nil, allowanceGrantID: AllowanceGrantID? = nil
     ) {
         self.commandID = commandID
         self.accountID = accountID
@@ -54,6 +65,7 @@ public struct LedgerEntry: Equatable, Sendable {
         self.effectiveAt = dates.effective
         self.recordedAt = dates.recorded
         self.reversesCommandID = reversesCommandID
+        self.allowanceGrantID = allowanceGrantID
     }
 }
 
@@ -88,6 +100,7 @@ public enum LedgerError: Error, Equatable, Sendable {
     case missingCorrectionReason
     case missingCorrectionAttribution
     case missingStatementProvenance
+    case allowance(AllowanceError)
     case money(MoneyError)
 }
 
@@ -103,10 +116,14 @@ public struct Ledger: Sendable {
         case transfer(TransferReceipt, effectiveAt: Date?)
         case correction(CorrectionReceipt)
         case reconciliation(ReconciliationCheckpoint, entryCount: Int)
+        case restrictedSpend(RestrictedSpendReceipt)
+        case allowanceEvent
     }
 
     private var applied: [UUID: AppliedOperation] = [:]
     private var reversedOperations: Set<UUID> = []
+    private var allowancePrograms: [UUID: AllowanceProgram] = [:]
+    private var allowanceGrants: [AllowanceGrantID: AllowanceGrant] = [:]
 
     public init() {}
 
@@ -138,6 +155,9 @@ public struct Ledger: Sendable {
             guard openingBalance.currency == account.currency else {
                 throw .money(.currencyMismatch(expected: account.currency, actual: openingBalance.currency))
             }
+            if account.kind == .restricted, openingBalance.minorUnits != 0 {
+                throw .allowance(.restrictedOpeningBalance)
+            }
             entry = LedgerEntry(commandID: id, accountID: account.id, kind: .openingBalance, change: openingBalance, dates: dates)
             newBalance = openingBalance
         case let .income(accountID, amount):
@@ -157,12 +177,19 @@ public struct Ledger: Sendable {
         throws(LedgerError) -> (LedgerEntry, Money)
     {
         let current = try balance(for: accountID)
+        try requireOrdinaryAccount(accountID)
         guard amount.minorUnits > 0 else { throw .nonPositiveAmount }
 
         let change = isExpense ? Money(minorUnits: -amount.minorUnits, currency: amount.currency) : amount
         let updated = try adding(change, to: current)
         let entry = LedgerEntry(commandID: id, accountID: accountID, kind: isExpense ? .expense : .income, change: change, dates: dates)
         return (entry, updated)
+    }
+
+    private func requireOrdinaryAccount(_ accountID: UUID) throws(LedgerError) {
+        if accounts[accountID]?.kind == .restricted {
+            throw .allowance(.restrictedAccountOperation(accountID))
+        }
     }
 
     private func adding(_ change: Money, to balance: Money) throws(LedgerError) -> Money {
@@ -200,6 +227,8 @@ extension Ledger {
         guard sourceID != destinationID else { throw .sameTransferAccount }
         var sourceBalance = try balance(for: sourceID)
         var destinationBalance = try balance(for: destinationID)
+        try requireOrdinaryAccount(sourceID)
+        try requireOrdinaryAccount(destinationID)
         guard transfer.sent.minorUnits > 0, transfer.received.minorUnits > 0 else {
             throw .nonPositiveAmount
         }
@@ -292,8 +321,11 @@ extension Ledger {
         }
 
         var staged = self
+        let dueExpiries = try staged.expireDueCorrectionGrants(originalID, dates: dates)
         let reversals = try staged.reverse(originalEntries, originalID: originalID, id: id, dates: dates)
+        let restoredGrants = try staged.restoreRestrictedSpend(originalID)
         let replacements = try staged.postReplacement(correction.replacement, dates: dates)
+        let adjustments = try staged.reexpireRestoredGrants(restoredGrants, id: id, dates: dates)
         let receipt = CorrectionReceipt(
             commandID: id,
             correction: correction,
@@ -301,7 +333,8 @@ extension Ledger {
             effectiveAt: dates.effective,
             recordedAt: dates.recorded,
             reversalEntries: reversals,
-            replacementEntries: replacements
+            replacementEntries: replacements,
+            adjustmentEntries: dueExpiries + adjustments
         )
         staged.reversedOperations.insert(originalID)
         staged.applied[id] = .correction(receipt)
@@ -316,7 +349,9 @@ extension Ledger {
             return [entry]
         case let .transfer(receipt, _):
             return receipt.entries
-        case .posting, .correction, .reconciliation:
+        case let .restrictedSpend(receipt):
+            return [receipt.entry]
+        case .posting, .correction, .reconciliation, .allowanceEvent:
             throw .unsupportedCorrectionTarget(id)
         }
     }
@@ -350,6 +385,9 @@ extension Ledger {
             return [try apply(command, id: id, effectiveAt: dates.effective, recordedAt: dates.recorded)]
         case let .transfer(id, transfer):
             return try apply(transfer, id: id, effectiveAt: dates.effective, recordedAt: dates.recorded).entries
+        case let .restrictedSpend(id, accountID, amount):
+            let spend = RestrictedSpend(accountID: accountID, amount: amount, effectiveAt: dates.effective)
+            return [try postRestrictedSpend(spend, id: id, recordedAt: dates.recorded, isCorrection: true).entry]
         case nil:
             return []
         }
@@ -429,5 +467,241 @@ extension Ledger {
         let result = Int64(bitPattern: low)
         guard high == (result < 0 ? -1 : 0) else { throw .money(.overflow) }
         return Money(minorUnits: result, currency: account.currency)
+    }
+}
+
+extension Ledger {
+    public func allowanceProgram(for id: UUID) -> AllowanceProgram? {
+        allowancePrograms[id]
+    }
+
+    public func grants(for accountID: UUID) -> [AllowanceGrant] {
+        allowanceGrants.values.filter { $0.accountID == accountID }.sorted(by: AllowanceGrant.expiresFirst)
+    }
+
+    public mutating func registerAllowance(_ program: AllowanceProgram) throws(LedgerError) {
+        guard allowancePrograms[program.id] == nil else { throw .allowance(.duplicateProgram(program.id)) }
+        let currency = try restrictedCurrency(for: program.accountID)
+        for version in program.versions {
+            try requireAllowanceCurrency(version.amount, currency)
+        }
+        allowancePrograms[program.id] = program
+    }
+
+    public mutating func addAllowanceVersion(
+        _ version: AllowanceRuleVersion, to programID: UUID, recordedAt: Date
+    ) throws(LedgerError) {
+        guard var program = allowancePrograms[programID] else { throw .allowance(.unknownProgram(programID)) }
+        try requireAllowanceCurrency(version.amount, restrictedCurrency(for: program.accountID))
+        do {
+            try program.addVersion(version, recordedAt: recordedAt)
+        } catch {
+            throw .allowance(error)
+        }
+        allowancePrograms[programID] = program
+    }
+
+    /// Posts only newly due grants and expiries. The caller chooses when to
+    /// run catch-up; grant and expiry identity does not depend on the window.
+    @discardableResult
+    public mutating func catchUpAllowance(
+        _ programID: UUID, through cutoff: Date, recordedAt: Date = Date()
+    ) throws(LedgerError) -> [LedgerEntry] {
+        guard let program = allowancePrograms[programID] else { throw .allowance(.unknownProgram(programID)) }
+        _ = try EntryDates(effective: cutoff, recorded: recordedAt)
+        guard cutoff <= recordedAt else { throw .allowance(.cutoffAfterAuditTime) }
+        var events: [AllowanceEvent] = []
+        for grant in program.scheduledGrants(through: cutoff) where allowanceGrants[grant.id] == nil {
+            events.append(.grant(grant))
+            if grant.expiresAt <= cutoff { events.append(.expiry(grant)) }
+        }
+        for grant in allowanceGrants.values where grant.id.programID == programID &&
+                grant.expiryCommandID == nil && grant.expiresAt <= cutoff {
+            events.append(.expiry(grant))
+        }
+
+        var staged = self
+        var posted: [LedgerEntry] = []
+        for event in events.sorted(by: AllowanceEvent.comesFirst) {
+            posted.append(try staged.postAllowance(event, recordedAt: recordedAt))
+        }
+        self = staged
+        return posted
+    }
+
+    /// Current unconsumed allocations eligible at this instant. For statement
+    /// history, use the dated journal via reconciliation instead.
+    public func restrictedSpendableBalance(for accountID: UUID, at instant: Date) throws(LedgerError) -> Money {
+        let currency = try restrictedCurrency(for: accountID)
+        _ = try EntryDates(effective: instant, recorded: instant)
+        let zero = Money(minorUnits: 0, currency: currency)
+        var total = zero
+        for grant in spendableGrants(accountID: accountID, at: instant) {
+            total = try adding(grant.remaining, to: total)
+        }
+        return total
+    }
+
+    public func restrictedSpendReceipt(for id: UUID) -> RestrictedSpendReceipt? {
+        guard case let .restrictedSpend(receipt) = applied[id] else { return nil }
+        return receipt
+    }
+
+    @discardableResult
+    public mutating func apply(
+        _ spend: RestrictedSpend, id: UUID, recordedAt: Date = Date()
+    ) throws(LedgerError) -> RestrictedSpendReceipt {
+        try postRestrictedSpend(spend, id: id, recordedAt: recordedAt, isCorrection: false)
+    }
+
+    private mutating func postRestrictedSpend(
+        _ spend: RestrictedSpend, id: UUID, recordedAt: Date, isCorrection: Bool
+    ) throws(LedgerError) -> RestrictedSpendReceipt {
+        if let previous = applied[id] {
+            guard case let .restrictedSpend(receipt) = previous, receipt.spend == spend else {
+                throw .commandConflict(id)
+            }
+            return receipt
+        }
+        let currency = try restrictedCurrency(for: spend.accountID)
+        try requireAllowanceCurrency(spend.amount, currency)
+        guard spend.amount.minorUnits > 0 else { throw .nonPositiveAmount }
+        let dates = try EntryDates(effective: spend.effectiveAt, recorded: recordedAt)
+        guard dates.effective <= dates.recorded else { throw .allowance(.futureRestrictedPosting) }
+        if !isCorrection, entries.contains(where: {
+            $0.accountID == spend.accountID && $0.effectiveAt > spend.effectiveAt &&
+            ($0.kind == .restrictedSpend || $0.kind == .restrictedExpiry)
+        }) {
+            // Fresh historic spending must not silently reorder already
+            // audited allocations. Corrections preserve the original trail.
+            throw .allowance(.historicalSpendRequiresCorrection)
+        }
+        var outstanding = spend.amount.minorUnits
+        var allocations: [AllowanceAllocation] = []
+        var updates: [AllowanceGrant] = []
+        for var grant in spendableGrants(accountID: spend.accountID, at: spend.effectiveAt) {
+            let used = min(outstanding, grant.remaining.minorUnits)
+            let allocated = Money(minorUnits: used, currency: currency)
+            grant.remaining = Money(minorUnits: grant.remaining.minorUnits - used, currency: currency)
+            allocations.append(AllowanceAllocation(grantID: grant.id, amount: allocated))
+            updates.append(grant)
+            outstanding -= used
+            if outstanding == 0 { break }
+        }
+        guard outstanding == 0 else { throw .allowance(.insufficientEligibleFunds) }
+        let change = Money(minorUnits: -spend.amount.minorUnits, currency: currency)
+        let entry = LedgerEntry(
+            commandID: id, accountID: spend.accountID, kind: .restrictedSpend, change: change, dates: dates
+        )
+        let updated = try adding(change, to: balance(for: spend.accountID))
+        let receipt = RestrictedSpendReceipt(spend: spend, entry: entry, allocations: allocations)
+        for grant in updates { allowanceGrants[grant.id] = grant }
+        balances[spend.accountID] = updated
+        entries.append(entry)
+        applied[id] = .restrictedSpend(receipt)
+        return receipt
+    }
+
+    private func restrictedCurrency(for accountID: UUID) throws(LedgerError) -> Currency {
+        guard let account = accounts[accountID] else { throw .unknownAccount(accountID) }
+        guard account.kind == .restricted else { throw .allowance(.ordinaryAccount(accountID)) }
+        return account.currency
+    }
+
+    private func requireAllowanceCurrency(_ amount: Money, _ currency: Currency) throws(LedgerError) {
+        guard amount.currency == currency else {
+            throw .money(.currencyMismatch(expected: currency, actual: amount.currency))
+        }
+    }
+
+    private func spendableGrants(accountID: UUID, at instant: Date) -> [AllowanceGrant] {
+        grants(for: accountID).filter {
+            $0.remaining.minorUnits > 0 && $0.grantedAt <= instant && instant < $0.expiresAt
+        }
+    }
+
+    private mutating func postAllowance(_ event: AllowanceEvent, recordedAt: Date) throws(LedgerError) -> LedgerEntry {
+        var id = UUID()
+        while applied[id] != nil { id = UUID() }
+        let dates = try EntryDates(effective: event.date, recorded: recordedAt)
+        let kind: LedgerEntry.Kind
+        let change: Money
+        var grant: AllowanceGrant
+        switch event {
+        case let .grant(newGrant):
+            grant = newGrant
+            kind = .restrictedGrant
+            change = grant.amount
+        case let .expiry(expiring):
+            guard let existing = allowanceGrants[expiring.id] else { throw .allowance(.unknownGrant(expiring.id)) }
+            grant = existing
+            kind = .restrictedExpiry
+            change = Money(minorUnits: -grant.remaining.minorUnits, currency: grant.amount.currency)
+            grant.remaining = Money(minorUnits: 0, currency: grant.amount.currency)
+            grant.expiryCommandID = id
+        }
+        let updated = try adding(change, to: balance(for: grant.accountID))
+        let entry = LedgerEntry(commandID: id, accountID: grant.accountID, kind: kind,
+                                change: change, dates: dates, allowanceGrantID: grant.id)
+        allowanceGrants[grant.id] = grant
+        balances[grant.accountID] = updated
+        entries.append(entry)
+        applied[id] = .allowanceEvent
+        return entry
+    }
+
+    private mutating func expireDueCorrectionGrants(
+        _ originalID: UUID, dates: EntryDates
+    ) throws(LedgerError) -> [LedgerEntry] {
+        guard let receipt = restrictedSpendReceipt(for: originalID) else { return [] }
+        guard dates.effective >= receipt.spend.effectiveAt else { throw .allowance(.correctionBeforeSpend) }
+        guard dates.effective <= dates.recorded else { throw .allowance(.futureRestrictedPosting) }
+        var posted: [LedgerEntry] = []
+        for allocation in receipt.allocations {
+            guard let grant = allowanceGrants[allocation.grantID] else {
+                throw .allowance(.unknownGrant(allocation.grantID))
+            }
+            // Expire what was left at the original cutoff before restoring
+            // a spend later. Otherwise catch-up would backdate the restored
+            // portion and understate the historical balance.
+            if grant.expiryCommandID == nil, grant.expiresAt <= dates.effective {
+                posted.append(try postAllowance(.expiry(grant), recordedAt: dates.recorded))
+            }
+        }
+        return posted
+    }
+
+    private mutating func restoreRestrictedSpend(_ originalID: UUID) throws(LedgerError) -> [AllowanceGrantID] {
+        guard let receipt = restrictedSpendReceipt(for: originalID) else { return [] }
+        var expired: [AllowanceGrantID] = []
+        for allocation in receipt.allocations {
+            guard var grant = allowanceGrants[allocation.grantID] else {
+                throw .allowance(.unknownGrant(allocation.grantID))
+            }
+            grant.remaining = try adding(allocation.amount, to: grant.remaining)
+            allowanceGrants[grant.id] = grant
+            if grant.expiryCommandID != nil { expired.append(grant.id) }
+        }
+        return expired
+    }
+
+    private mutating func reexpireRestoredGrants(
+        _ expired: [AllowanceGrantID], id: UUID, dates: EntryDates
+    ) throws(LedgerError) -> [LedgerEntry] {
+        var posted: [LedgerEntry] = []
+        for grantID in expired {
+            guard var grant = allowanceGrants[grantID] else { throw .allowance(.unknownGrant(grantID)) }
+            guard grant.remaining.minorUnits > 0 else { continue }
+            let reexpiryDates = try EntryDates(effective: max(grant.expiresAt, dates.effective), recorded: dates.recorded)
+            let change = Money(minorUnits: -grant.remaining.minorUnits, currency: grant.amount.currency)
+            balances[grant.accountID] = try adding(change, to: balance(for: grant.accountID))
+            grant.remaining = Money(minorUnits: 0, currency: grant.amount.currency)
+            allowanceGrants[grantID] = grant
+            let entry = LedgerEntry(commandID: id, accountID: grant.accountID, kind: .restrictedExpiry,
+                                    change: change, dates: reexpiryDates, allowanceGrantID: grantID)
+            posted.append(entry)
+        }
+        entries.append(contentsOf: posted)
+        return posted
     }
 }
