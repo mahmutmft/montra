@@ -37,9 +37,17 @@ public struct LedgerEntry: Equatable, Sendable {
         case restrictedGrant
         case restrictedSpend
         case restrictedExpiry
+        case debtPrincipal
+        case debtInterestReceived
+        case debtInterestPaid
+        case debtFee
 
         public var isOrdinaryExpense: Bool {
-            self == .expense || self == .transferFee
+            self == .expense || self == .transferFee || self == .debtInterestPaid || self == .debtFee
+        }
+
+        public var isOrdinaryIncome: Bool {
+            self == .income || self == .debtInterestReceived
         }
     }
 
@@ -53,10 +61,11 @@ public struct LedgerEntry: Equatable, Sendable {
     public let recordedAt: Date
     public let reversesCommandID: UUID?
     public let allowanceGrantID: AllowanceGrantID?
+    public let loanID: UUID?
 
     fileprivate init(
         commandID: UUID, accountID: UUID, kind: Kind, change: Money,
-        dates: EntryDates, reversesCommandID: UUID? = nil, allowanceGrantID: AllowanceGrantID? = nil
+        dates: EntryDates, reversesCommandID: UUID? = nil, allowanceGrantID: AllowanceGrantID? = nil, loanID: UUID? = nil
     ) {
         self.commandID = commandID
         self.accountID = accountID
@@ -66,6 +75,7 @@ public struct LedgerEntry: Equatable, Sendable {
         self.recordedAt = dates.recorded
         self.reversesCommandID = reversesCommandID
         self.allowanceGrantID = allowanceGrantID
+        self.loanID = loanID
     }
 }
 
@@ -101,6 +111,7 @@ public enum LedgerError: Error, Equatable, Sendable {
     case missingCorrectionAttribution
     case missingStatementProvenance
     case allowance(AllowanceError)
+    case debt(DebtError)
     case money(MoneyError)
 }
 
@@ -118,12 +129,14 @@ public struct Ledger: Sendable {
         case reconciliation(ReconciliationCheckpoint, entryCount: Int)
         case restrictedSpend(RestrictedSpendReceipt)
         case allowanceEvent
+        case debt(DebtReceipt, effectiveAt: Date?)
     }
 
     private var applied: [UUID: AppliedOperation] = [:]
     private var reversedOperations: Set<UUID> = []
     private var allowancePrograms: [UUID: AllowanceProgram] = [:]
     private var allowanceGrants: [AllowanceGrantID: AllowanceGrant] = [:]
+    private var debtPositions: [UUID: DebtPosition] = [:]
 
     public init() {}
 
@@ -323,6 +336,7 @@ extension Ledger {
         var staged = self
         let dueExpiries = try staged.expireDueCorrectionGrants(originalID, dates: dates)
         let reversals = try staged.reverse(originalEntries, originalID: originalID, id: id, dates: dates)
+        try staged.reverseDebtPrincipal(for: originalID, dates: dates)
         let restoredGrants = try staged.restoreRestrictedSpend(originalID)
         let replacements = try staged.postReplacement(correction.replacement, dates: dates)
         let adjustments = try staged.reexpireRestoredGrants(restoredGrants, id: id, dates: dates)
@@ -351,6 +365,8 @@ extension Ledger {
             return receipt.entries
         case let .restrictedSpend(receipt):
             return [receipt.entry]
+        case let .debt(receipt, _):
+            return receipt.entries
         case .posting, .correction, .reconciliation, .allowanceEvent:
             throw .unsupportedCorrectionTarget(id)
         }
@@ -369,7 +385,7 @@ extension Ledger {
             balances[accountID] = try adding(change, to: current)
             entries.append(LedgerEntry(
                 commandID: id, accountID: accountID, kind: original.kind, change: change,
-                dates: dates, reversesCommandID: originalID
+                dates: dates, reversesCommandID: originalID, loanID: original.loanID
             ))
         }
         self.entries.append(contentsOf: entries)
@@ -388,6 +404,8 @@ extension Ledger {
         case let .restrictedSpend(id, accountID, amount):
             let spend = RestrictedSpend(accountID: accountID, amount: amount, effectiveAt: dates.effective)
             return [try postRestrictedSpend(spend, id: id, recordedAt: dates.recorded, isCorrection: true).entry]
+        case let .debt(id, command):
+            return try apply(command, id: id, effectiveAt: dates.effective, recordedAt: dates.recorded).entries
         case nil:
             return []
         }
@@ -483,7 +501,7 @@ extension Ledger {
         guard allowancePrograms[program.id] == nil else { throw .allowance(.duplicateProgram(program.id)) }
         let currency = try restrictedCurrency(for: program.accountID)
         for version in program.versions {
-            try requireAllowanceCurrency(version.amount, currency)
+            try requireCurrency(version.amount, currency)
         }
         allowancePrograms[program.id] = program
     }
@@ -492,7 +510,7 @@ extension Ledger {
         _ version: AllowanceRuleVersion, to programID: UUID, recordedAt: Date
     ) throws(LedgerError) {
         guard var program = allowancePrograms[programID] else { throw .allowance(.unknownProgram(programID)) }
-        try requireAllowanceCurrency(version.amount, restrictedCurrency(for: program.accountID))
+        try requireCurrency(version.amount, restrictedCurrency(for: program.accountID))
         do {
             try program.addVersion(version, recordedAt: recordedAt)
         } catch {
@@ -564,7 +582,7 @@ extension Ledger {
             return receipt
         }
         let currency = try restrictedCurrency(for: spend.accountID)
-        try requireAllowanceCurrency(spend.amount, currency)
+        try requireCurrency(spend.amount, currency)
         guard spend.amount.minorUnits > 0 else { throw .nonPositiveAmount }
         let dates = try EntryDates(effective: spend.effectiveAt, recorded: recordedAt)
         guard dates.effective <= dates.recorded else { throw .allowance(.futureRestrictedPosting) }
@@ -608,7 +626,7 @@ extension Ledger {
         return account.currency
     }
 
-    private func requireAllowanceCurrency(_ amount: Money, _ currency: Currency) throws(LedgerError) {
+    private func requireCurrency(_ amount: Money, _ currency: Currency) throws(LedgerError) {
         guard amount.currency == currency else {
             throw .money(.currencyMismatch(expected: currency, actual: amount.currency))
         }
@@ -703,5 +721,168 @@ extension Ledger {
         }
         entries.append(contentsOf: posted)
         return posted
+    }
+}
+
+extension Ledger {
+    public func debtPosition(for loanID: UUID) -> DebtPosition? {
+        debtPositions[loanID]
+    }
+
+    public func debtReceipt(for id: UUID) -> DebtReceipt? {
+        guard case let .debt(receipt, _) = applied[id] else { return nil }
+        return receipt
+    }
+
+    /// Posts the cash legs and changes the loan position together. Neither
+    /// outstanding receivables nor liabilities are added to account balances.
+    @discardableResult
+    public mutating func apply(
+        _ command: DebtCommand, id: UUID, effectiveAt: Date? = nil, recordedAt: Date = Date()
+    ) throws(LedgerError) -> DebtReceipt {
+        if let previous = applied[id] {
+            guard case let .debt(receipt, originalDate) = previous,
+                  receipt.command == command, originalDate == effectiveAt else { throw .commandConflict(id) }
+            return receipt
+        }
+        let dates = try EntryDates(effective: effectiveAt, recorded: recordedAt)
+        let position: DebtPosition
+        let principalChange: Money
+        let legs: [LedgerEntry]
+        let accountID: UUID
+        switch command {
+        case let .originate(loan, fundingAccountID, principal, attribution):
+            guard debtPositions[loan.id] == nil else { throw .debt(.duplicateLoan(loan.id)) }
+            guard loan.counterparty.hasNonWhitespaceContent else { throw .debt(.missingCounterparty) }
+            guard attribution.hasNonWhitespaceContent else { throw .debt(.missingAttribution) }
+            try validateDebtAmount(principal, currency: loan.currency)
+            accountID = fundingAccountID
+            position = DebtPosition(
+                loan: loan, originationCommandID: id, originationEffectiveAt: dates.effective,
+                originalPrincipal: principal, outstandingPrincipal: principal, isVoided: false
+            )
+            principalChange = principal
+            let cashSign: Int64 = loan.direction == .receivable ? -1 : 1
+            let change = Money(minorUnits: cashSign * principal.minorUnits, currency: loan.currency)
+            legs = [debtLeg(id: id, accountID: accountID, loanID: loan.id, kind: .debtPrincipal,
+                            change: change, dates: dates)]
+        case let .repay(repayment):
+            let prepared = try prepareRepayment(repayment, id: id, dates: dates)
+            accountID = repayment.accountID
+            position = prepared.position
+            principalChange = Money(minorUnits: -repayment.principal.minorUnits, currency: position.loan.currency)
+            legs = prepared.legs
+        }
+
+        let originalBalance = try balance(for: accountID)
+        try requireOrdinaryAccount(accountID)
+        try requireCurrency(originalBalance, position.loan.currency)
+        var updated = originalBalance
+        for entry in legs {
+            updated = try adding(entry.change, to: updated)
+        }
+
+        let receipt = DebtReceipt(
+            commandID: id, command: command, loanID: position.loan.id, originationCommandID: position.originationCommandID,
+            principalChange: principalChange, outstandingPrincipalAfter: position.outstandingPrincipal, entries: legs
+        )
+        balances[accountID] = updated
+        debtPositions[position.loan.id] = position
+        entries.append(contentsOf: legs)
+        applied[id] = .debt(receipt, effectiveAt: effectiveAt)
+        return receipt
+    }
+
+    private func prepareRepayment(
+        _ repayment: DebtRepayment, id: UUID, dates: EntryDates
+    ) throws(LedgerError) -> (position: DebtPosition, legs: [LedgerEntry]) {
+        let loanID = repayment.loanID
+        guard var position = debtPositions[loanID] else { throw .debt(.unknownLoan(loanID)) }
+        guard !position.isVoided else { throw .debt(.voidedLoan(loanID)) }
+        guard dates.effective >= position.originationEffectiveAt else { throw .debt(.repaymentBeforeOrigination(loanID)) }
+        guard repayment.attribution.hasNonWhitespaceContent else { throw .debt(.missingAttribution) }
+        let currency = position.loan.currency
+        try validateDebtAmount(repayment.principal, currency: currency)
+        guard repayment.principal.minorUnits <= position.outstandingPrincipal.minorUnits else {
+            throw .debt(.principalOverpayment(loanID))
+        }
+
+        let receivesPayment = position.loan.direction == .receivable
+        let sign: Int64 = receivesPayment ? 1 : -1
+        let principalCash = Money(minorUnits: sign * repayment.principal.minorUnits, currency: currency)
+        var legs = [debtLeg(id: id, accountID: repayment.accountID, loanID: loanID, kind: .debtPrincipal,
+                            change: principalCash, dates: dates)]
+        if let interest = repayment.interest {
+            try validateDebtAmount(interest, currency: currency)
+            let cash = Money(minorUnits: sign * interest.minorUnits, currency: currency)
+            legs.append(debtLeg(
+                id: id, accountID: repayment.accountID, loanID: loanID,
+                kind: receivesPayment ? .debtInterestReceived : .debtInterestPaid, change: cash, dates: dates
+            ))
+        }
+        if let fee = repayment.fee {
+            try validateDebtAmount(fee, currency: currency)
+            let cash = Money(minorUnits: -fee.minorUnits, currency: currency)
+            legs.append(debtLeg(id: id, accountID: repayment.accountID, loanID: loanID,
+                                kind: .debtFee, change: cash, dates: dates))
+        }
+
+        position.outstandingPrincipal = try historicalPrincipal(for: position, appending: legs)
+        return (position, legs)
+    }
+
+    private func validateDebtAmount(_ amount: Money, currency: Currency) throws(LedgerError) {
+        try requireCurrency(amount, currency)
+        guard amount.minorUnits > 0 else { throw .nonPositiveAmount }
+    }
+
+    private func debtLeg(
+        id: UUID, accountID: UUID, loanID: UUID, kind: LedgerEntry.Kind, change: Money, dates: EntryDates
+    ) -> LedgerEntry {
+        LedgerEntry(commandID: id, accountID: accountID, kind: kind, change: change, dates: dates, loanID: loanID)
+    }
+
+    private mutating func reverseDebtPrincipal(for originalID: UUID, dates: EntryDates) throws(LedgerError) {
+        guard let receipt = debtReceipt(for: originalID) else { return }
+        guard var position = debtPositions[receipt.loanID] else { throw .debt(.unknownLoan(receipt.loanID)) }
+        if let originalEntry = receipt.entries.first, dates.effective < originalEntry.effectiveAt {
+            throw .debt(.correctionBeforeOriginal(receipt.loanID))
+        }
+        if case .originate = receipt.command {
+            guard position.outstandingPrincipal == position.originalPrincipal else {
+                throw .debt(.activeRepayments(receipt.loanID))
+            }
+            position.isVoided = true
+        }
+        position.outstandingPrincipal = try historicalPrincipal(for: position)
+        debtPositions[receipt.loanID] = position
+    }
+
+    /// Cash principal increases a liability and decreases a receivable. Both
+    /// histories must stay within zero and original principal at every cutoff.
+    private func historicalPrincipal(for position: DebtPosition, appending newEntries: [LedgerEntry] = [])
+        throws(LedgerError) -> Money
+    {
+        let loan = position.loan
+        func belongsToLoan(_ entry: LedgerEntry) -> Bool {
+            entry.loanID == loan.id && entry.kind == .debtPrincipal
+        }
+        let principalEntries = entries.filter(belongsToLoan) + newEntries.filter(belongsToLoan)
+        let ordered = principalEntries.enumerated().sorted {
+            if $0.element.effectiveAt == $1.element.effectiveAt { return $0.offset < $1.offset }
+            return $0.element.effectiveAt < $1.element.effectiveAt
+        }
+        var current: Int64 = 0
+        for item in ordered {
+            let cash = item.element.change.minorUnits
+            let (next, overflow) = loan.direction == .liability
+                ? current.addingReportingOverflow(cash) : current.subtractingReportingOverflow(cash)
+            guard !overflow else { throw .money(.overflow) }
+            guard (0...position.originalPrincipal.minorUnits).contains(next) else {
+                throw .debt(.invalidHistoricalPrincipal(loan.id))
+            }
+            current = next
+        }
+        return Money(minorUnits: current, currency: loan.currency)
     }
 }
