@@ -1,0 +1,23 @@
+name: Swift Package
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build and test (Swift 6.2.3)
+    runs-on: ubuntu-24.04
+    container: swift:6.2.3-noble
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: swift build
+      - run: swift test
