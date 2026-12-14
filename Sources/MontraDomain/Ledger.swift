@@ -954,7 +954,18 @@ extension Ledger {
         } catch {
             throw .plan(.calendar(error))
         }
-        return scheduled.map { plannedPositions[$0.id]?.occurrence ?? $0 }
+        let materialized = plannedPositions.values.compactMap { position -> PlannedOccurrence? in
+            let occurrence = position.occurrence
+            guard case let .monthly(id) = occurrence.id, id.ruleID == planID,
+                  window.contains(occurrence.dueAt) else { return nil }
+            return occurrence
+        }
+        let unmaterialized = scheduled.filter { plannedPositions[$0.id] == nil }
+        return (materialized + unmaterialized).sorted {
+            if $0.dueAt != $1.dueAt { return $0.dueAt < $1.dueAt }
+            guard case let .monthly(lhs) = $0.id, case let .monthly(rhs) = $1.id else { return false }
+            return lhs.month.index < rhs.month.index
+        }
     }
 
     /// Saves due occurrences once as plans. Any future occurrences in the

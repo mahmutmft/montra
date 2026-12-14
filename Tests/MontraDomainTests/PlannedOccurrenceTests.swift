@@ -269,3 +269,31 @@ func obligationsAndSubscriptionsSupportPartialAndFinalPayments(kind: PlanTerms.K
     try ledger.confirm(request, id: UUID(), effectiveAt: reversed, recordedAt: reversed)
     #expect(ledger.plannedPosition(for: id)?.remaining == money(0))
 }
+
+@Test func materializedOccurrenceRemainsInItsOriginalWindowAtAnExactRuleCutover() throws {
+    var ledger = Ledger()
+    let ruleID = UUID()
+    let start = try instant(1)
+    let cutover = try instant(10)
+    let original = try terms(.subscription, amount: money(500))
+    try ledger.registerRecurringPlan(
+        RecurringPlan(id: ruleID, anchor: try FinancialMonth(year: 2024, month: 1),
+                      initialRule: try rule(start, day: 10), terms: original)
+    )
+    let historical = try FinancialPeriod(start: cutover, end: instant(11))
+    let caught = try ledger.catchUpRecurringPlan(ruleID, in: historical, recordedAt: cutover)
+    let created = try #require(caught.first)
+    try ledger.addRecurringPlanVersion(rule(cutover, day: 15), terms: terms(.subscription, amount: money(600)),
+                                       to: ruleID, recordedAt: cutover)
+
+    let shifted = try FinancialPeriod(start: instant(15), end: instant(16))
+    let recorded = try ledger.previewRecurringPlan(ruleID, in: historical)
+    #expect(recorded == [created.occurrence])
+    #expect(try ledger.previewRecurringPlan(ruleID, in: shifted).isEmpty)
+    #expect(try ledger.catchUpRecurringPlan(ruleID, in: shifted, recordedAt: instant(16)).isEmpty)
+    let future = try FinancialPeriod(start: instant(1, month: 2), end: instant(1, month: 3))
+    let next = try ledger.previewRecurringPlan(ruleID, in: future)
+    #expect(try next.map(\.dueAt) == [instant(15, month: 2)])
+    #expect(next.map(\.terms.amount) == [money(600)])
+    #expect(ledger.entries.isEmpty)
+}
