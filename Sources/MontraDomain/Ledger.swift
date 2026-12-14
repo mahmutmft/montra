@@ -1,3 +1,4 @@
+import struct Foundation.Date
 import struct Foundation.UUID
 
 public struct Account: Equatable, Sendable {
@@ -38,6 +39,35 @@ public struct LedgerEntry: Equatable, Sendable {
 
     /// The signed change in the account's native currency.
     public let change: Money
+    public let effectiveAt: Date
+    public let recordedAt: Date
+    public let reversesCommandID: UUID?
+
+    fileprivate init(
+        commandID: UUID, accountID: UUID, kind: Kind, change: Money,
+        dates: EntryDates, reversesCommandID: UUID? = nil
+    ) {
+        self.commandID = commandID
+        self.accountID = accountID
+        self.kind = kind
+        self.change = change
+        self.effectiveAt = dates.effective
+        self.recordedAt = dates.recorded
+        self.reversesCommandID = reversesCommandID
+    }
+}
+
+fileprivate struct EntryDates {
+    let effective: Date
+    let recorded: Date
+
+    init(effective: Date?, recorded: Date) throws(LedgerError) {
+        let effective = effective ?? recorded
+        guard effective.timeIntervalSinceReferenceDate.isFinite,
+              recorded.timeIntervalSinceReferenceDate.isFinite else { throw .invalidEntryDate }
+        self.effective = effective
+        self.recorded = recorded
+    }
 }
 
 public enum LedgerError: Error, Equatable, Sendable {
@@ -51,6 +81,12 @@ public enum LedgerError: Error, Equatable, Sendable {
     case missingExchangeQuote
     case exchangeQuoteCurrencyMismatch
     case unexplainedExchangeDiscrepancy
+    case invalidEntryDate
+    case unknownOperation(UUID)
+    case unsupportedCorrectionTarget(UUID)
+    case alreadyReversed(UUID)
+    case missingCorrectionReason
+    case missingCorrectionAttribution
     case money(MoneyError)
 }
 
@@ -62,11 +98,13 @@ public struct Ledger: Sendable {
 
     private var balances: [UUID: Money] = [:]
     private enum AppliedOperation: Sendable {
-        case posting(LedgerCommand, LedgerEntry)
-        case transfer(TransferReceipt)
+        case posting(LedgerCommand, effectiveAt: Date?, entry: LedgerEntry)
+        case transfer(TransferReceipt, effectiveAt: Date?)
+        case correction(CorrectionReceipt)
     }
 
     private var applied: [UUID: AppliedOperation] = [:]
+    private var reversedOperations: Set<UUID> = []
 
     public init() {}
 
@@ -78,14 +116,18 @@ public struct Ledger: Sendable {
     /// Retrying an identical successful command returns its original entry.
     /// Validation finishes before the ledger changes.
     @discardableResult
-    public mutating func apply(_ command: LedgerCommand, id: UUID) throws(LedgerError) -> LedgerEntry {
+    public mutating func apply(
+        _ command: LedgerCommand, id: UUID, effectiveAt: Date? = nil, recordedAt: Date = Date()
+    ) throws(LedgerError) -> LedgerEntry {
         if let previous = applied[id] {
-            guard case let .posting(original, entry) = previous, original == command else {
+            guard case let .posting(original, originalDate, entry) = previous,
+                  original == command, originalDate == effectiveAt else {
                 throw .commandConflict(id)
             }
             return entry
         }
 
+        let dates = try EntryDates(effective: effectiveAt, recorded: recordedAt)
         let entry: LedgerEntry
         let newBalance: Money
         switch command {
@@ -94,22 +136,22 @@ public struct Ledger: Sendable {
             guard openingBalance.currency == account.currency else {
                 throw .money(.currencyMismatch(expected: account.currency, actual: openingBalance.currency))
             }
-            entry = LedgerEntry(commandID: id, accountID: account.id, kind: .openingBalance, change: openingBalance)
+            entry = LedgerEntry(commandID: id, accountID: account.id, kind: .openingBalance, change: openingBalance, dates: dates)
             newBalance = openingBalance
         case let .income(accountID, amount):
-            (entry, newBalance) = try posting(id: id, accountID: accountID, amount: amount, isExpense: false)
+            (entry, newBalance) = try posting(id: id, accountID: accountID, amount: amount, isExpense: false, dates: dates)
         case let .expense(accountID, amount):
-            (entry, newBalance) = try posting(id: id, accountID: accountID, amount: amount, isExpense: true)
+            (entry, newBalance) = try posting(id: id, accountID: accountID, amount: amount, isExpense: true, dates: dates)
         }
 
         if case let .open(account, _) = command { accounts[account.id] = account }
         balances[entry.accountID] = newBalance
         entries.append(entry)
-        applied[id] = .posting(command, entry)
+        applied[id] = .posting(command, effectiveAt: effectiveAt, entry: entry)
         return entry
     }
 
-    private func posting(id: UUID, accountID: UUID, amount: Money, isExpense: Bool)
+    private func posting(id: UUID, accountID: UUID, amount: Money, isExpense: Bool, dates: EntryDates)
         throws(LedgerError) -> (LedgerEntry, Money)
     {
         let current = try balance(for: accountID)
@@ -117,7 +159,7 @@ public struct Ledger: Sendable {
 
         let change = isExpense ? Money(minorUnits: -amount.minorUnits, currency: amount.currency) : amount
         let updated = try adding(change, to: current)
-        let entry = LedgerEntry(commandID: id, accountID: accountID, kind: isExpense ? .expense : .income, change: change)
+        let entry = LedgerEntry(commandID: id, accountID: accountID, kind: isExpense ? .expense : .income, change: change, dates: dates)
         return (entry, updated)
     }
 
@@ -132,21 +174,25 @@ public struct Ledger: Sendable {
 
 extension Ledger {
     public func transferReceipt(for commandID: UUID) -> TransferReceipt? {
-        guard case let .transfer(receipt) = applied[commandID] else { return nil }
+        guard case let .transfer(receipt, _) = applied[commandID] else { return nil }
         return receipt
     }
 
     /// Validates all legs and stages their resulting balances before publishing
     /// any changes to the journal or the command ID index.
     @discardableResult
-    public mutating func apply(_ transfer: Transfer, id: UUID) throws(LedgerError) -> TransferReceipt {
+    public mutating func apply(
+        _ transfer: Transfer, id: UUID, effectiveAt: Date? = nil, recordedAt: Date = Date()
+    ) throws(LedgerError) -> TransferReceipt {
         if let previous = applied[id] {
-            guard case let .transfer(receipt) = previous, receipt.transfer == transfer else {
+            guard case let .transfer(receipt, originalDate) = previous,
+                  receipt.transfer == transfer, originalDate == effectiveAt else {
                 throw .commandConflict(id)
             }
             return receipt
         }
 
+        let dates = try EntryDates(effective: effectiveAt, recorded: recordedAt)
         let sourceID = transfer.sourceAccountID
         let destinationID = transfer.destinationAccountID
         guard sourceID != destinationID else { throw .sameTransferAccount }
@@ -158,8 +204,8 @@ extension Ledger {
 
         let debit = Money(minorUnits: -transfer.sent.minorUnits, currency: transfer.sent.currency)
         var legs = [
-            LedgerEntry(commandID: id, accountID: sourceID, kind: .transferOut, change: debit),
-            LedgerEntry(commandID: id, accountID: destinationID, kind: .transferIn, change: transfer.received),
+            LedgerEntry(commandID: id, accountID: sourceID, kind: .transferOut, change: debit, dates: dates),
+            LedgerEntry(commandID: id, accountID: destinationID, kind: .transferIn, change: transfer.received, dates: dates),
         ]
         sourceBalance = try adding(debit, to: sourceBalance)
         destinationBalance = try adding(transfer.received, to: destinationBalance)
@@ -175,14 +221,14 @@ extension Ledger {
                 destinationBalance = try adding(change, to: destinationBalance)
                 feeAccountID = destinationID
             }
-            legs.append(LedgerEntry(commandID: id, accountID: feeAccountID, kind: .transferFee, change: change))
+            legs.append(LedgerEntry(commandID: id, accountID: feeAccountID, kind: .transferFee, change: change, dates: dates))
         }
         let quotedReceived = try compareQuote(for: transfer)
         let receipt = TransferReceipt(commandID: id, transfer: transfer, entries: legs, quotedReceived: quotedReceived)
         balances[sourceID] = sourceBalance
         balances[destinationID] = destinationBalance
         entries.append(contentsOf: legs)
-        applied[id] = .transfer(receipt)
+        applied[id] = .transfer(receipt, effectiveAt: effectiveAt)
         return receipt
     }
 
@@ -209,5 +255,101 @@ extension Ledger {
             }
         }
         return expected
+    }
+}
+
+extension Ledger {
+    public func correctionReceipt(for commandID: UUID) -> CorrectionReceipt? {
+        guard case let .correction(receipt) = applied[commandID] else { return nil }
+        return receipt
+    }
+
+    /// Reverses a posted operation and optionally posts a replacement, as one
+    /// mutation. The reversal retains the original classifications and amounts.
+    @discardableResult
+    public mutating func apply(
+        _ correction: Correction, id: UUID, recordedAt: Date = Date()
+    ) throws(LedgerError) -> CorrectionReceipt {
+        if let previous = applied[id] {
+            guard case let .correction(receipt) = previous, receipt.correction == correction else {
+                throw .commandConflict(id)
+            }
+            return receipt
+        }
+        guard correction.reason.hasNonWhitespaceContent else { throw .missingCorrectionReason }
+        guard correction.attribution.hasNonWhitespaceContent else { throw .missingCorrectionAttribution }
+        let originalID = correction.originalCommandID
+        guard !reversedOperations.contains(originalID) else { throw .alreadyReversed(originalID) }
+        let originalEntries = try correctableEntries(for: originalID)
+        let dates = try EntryDates(effective: correction.effectiveAt, recorded: recordedAt)
+
+        if let replacement = correction.replacement {
+            guard replacement.id != id, applied[replacement.id] == nil else {
+                throw .commandConflict(replacement.id)
+            }
+        }
+
+        var staged = self
+        let reversals = try staged.reverse(originalEntries, originalID: originalID, id: id, dates: dates)
+        let replacements = try staged.postReplacement(correction.replacement, dates: dates)
+        let receipt = CorrectionReceipt(
+            commandID: id,
+            correction: correction,
+            originalEffectiveAt: originalEntries[0].effectiveAt,
+            effectiveAt: dates.effective,
+            recordedAt: dates.recorded,
+            reversalEntries: reversals,
+            replacementEntries: replacements
+        )
+        staged.reversedOperations.insert(originalID)
+        staged.applied[id] = .correction(receipt)
+        self = staged
+        return receipt
+    }
+
+    private func correctableEntries(for id: UUID) throws(LedgerError) -> [LedgerEntry] {
+        guard let operation = applied[id] else { throw .unknownOperation(id) }
+        switch operation {
+        case let .posting(_, _, entry) where entry.kind != .openingBalance:
+            return [entry]
+        case let .transfer(receipt, _):
+            return receipt.entries
+        case .posting, .correction:
+            throw .unsupportedCorrectionTarget(id)
+        }
+    }
+
+    private mutating func reverse(
+        _ originals: [LedgerEntry], originalID: UUID, id: UUID, dates: EntryDates
+    ) throws(LedgerError) -> [LedgerEntry] {
+        var entries: [LedgerEntry] = []
+        for original in originals.reversed() {
+            let (opposite, overflow) = Int64.zero.subtractingReportingOverflow(original.change.minorUnits)
+            guard !overflow else { throw .money(.overflow) }
+            let change = Money(minorUnits: opposite, currency: original.change.currency)
+            let accountID = original.accountID
+            let current = try balance(for: accountID)
+            balances[accountID] = try adding(change, to: current)
+            entries.append(LedgerEntry(
+                commandID: id, accountID: accountID, kind: original.kind, change: change,
+                dates: dates, reversesCommandID: originalID
+            ))
+        }
+        self.entries.append(contentsOf: entries)
+        return entries
+    }
+
+    private mutating func postReplacement(
+        _ replacement: CorrectionReplacement?, dates: EntryDates
+    ) throws(LedgerError) -> [LedgerEntry] {
+        switch replacement {
+        case let .posting(id, command):
+            if case .open = command { throw .unsupportedCorrectionTarget(id) }
+            return [try apply(command, id: id, effectiveAt: dates.effective, recordedAt: dates.recorded)]
+        case let .transfer(id, transfer):
+            return try apply(transfer, id: id, effectiveAt: dates.effective, recordedAt: dates.recorded).entries
+        case nil:
+            return []
+        }
     }
 }
